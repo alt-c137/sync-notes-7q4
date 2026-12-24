@@ -4,6 +4,7 @@ trafilatura
 lxml_html_clean
 googlenewsdecoder
 pillow
+opencv-python-headless
 imageio-ffmpeg
 anthropic
 pynacl

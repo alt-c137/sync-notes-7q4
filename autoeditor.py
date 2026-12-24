@@ -13,6 +13,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -41,18 +42,24 @@ MODELS = {
     "openrouter:deepseek/deepseek-v4.1-flash": ("DeepSeek V4.1 Flash (OpenRouter)", 0.14, 0.42, True),
     "openrouter:qwen/qwen3.8-flash": ("Qwen 3.8 Flash (OpenRouter)", 0.15, 0.47, True),
 }
+# Тест 24.12.2026 (6 свежих статей на арабском и русском + проверка чужих ошибок):
+#  V4.1 Flash пишет в 3 раза быстрее V4 Flash и сохраняет больше фактов, но свои смысловые ошибки видит не все;
+#  V4 Pro — самый точный, нашёл то, что V4.1 у себя пропустила, но медленный и дороже. Поэтому пишет V4.1, проверяет Pro.
+#  GLM 5.3 Flash придумала «задержаны» вместо «операция против» и слишком легко ставит safe.
 # По итогам теста 27.11.2026 (8 статей, 4 подложенные ошибки, отбор, 11 фото):
 #  DeepSeek V4 Flash — отбор 10/10, все ошибки исправила, ~$0.0013 за пост — лучшая цена/качество;
 #  GLM 5.3 Flash и Claude Haiku 5.5 — почти так же хорошо, чуть дороже; Qwen — медленно (~56 с) и путал статьи;
 #  MiMo/MiniMax — ошибки в русском и пропуски аурата. Первая отвечающая из списка пишет посты.
-DEFAULT_CHAIN = ["commandcode:deepseek/deepseek-v4-flash", "commandcode:z-ai/glm-5.3-flash",
-                 "commandcode:claude-haiku-5-5", "openrouter:deepseek/deepseek-v4-flash"]
+DEFAULT_CHAIN = ["commandcode:deepseek/deepseek-v4.1-flash", "commandcode:deepseek/deepseek-v4-flash",
+                 "commandcode:z-ai/glm-5.3-flash", "commandcode:claude-haiku-5-5",
+                 "openrouter:deepseek/deepseek-v4.1-flash"]
+CHECKER = "commandcode:deepseek/deepseek-v4-pro"     # сверяет перевод с источником (/check pro)
 # Аурат: DeepSeek V4.1 Flash, GLM 5.3 Flash, Haiku — ни одного пропуска женщины на 11 фото
 VISION_CHAIN = ["commandcode:deepseek/deepseek-v4.1-flash", "commandcode:z-ai/glm-5.3-flash",
                 "commandcode:claude-haiku-5-5", "openrouter:deepseek/deepseek-v4.1-flash"]
 
 MAX_PICKS = 15               # сколько черновиков за один запуск
-CLAUDE_GRACE_MIN = 100       # режим auto: если Claude брал новости за это время — запасной не нужен
+CLAUDE_HOURS_UTC = (3, 8, 14)   # когда приходит Claude (08:00, 13:00, 19:00 по Ташкенту)
 WORKERS = 4                  # сколько новостей пишем одновременно
 USAGE = {}                   # spec: [токены на входе, на выходе]
 
@@ -84,7 +91,9 @@ def models_text(s):
         lines.append(f"{'• ' if spec == cur else ''}<code>/model {spec.split(':', 1)[1]}</code> — {label}, "
                      f"{pin}/{pout}{' 👁' if vision else ''}")
     lines += ["", "<code>/model default</code> — по умолчанию. 👁 — видит фото (аурат проверяет "
-              f"{model_label(VISION_CHAIN[0])}).", "Ключи — в панели на ПК (блок «ИИ-редактор»)."]
+              f"{model_label(VISION_CHAIN[0])}).",
+              f"Перевод проверяет: {model_label(CHECKER) if s.get('ai_check', 'pro') == 'pro' else 'та же модель'} "
+              "(<code>/check pro</code> · <code>/check self</code>).", "Ключи — в панели на ПК (блок «ИИ-редактор»)."]
     return "\n".join(lines)
 
 
@@ -96,6 +105,16 @@ def chain_of(s):
 def has_key(spec):
     provider = spec.split(":", 1)[0]
     return provider in PROVIDERS and bool(os.environ.get(PROVIDERS[provider][1]))
+
+
+def claude_came(runs, now):
+    """Приходил ли Claude в последнюю свою смену. GitHub запускает нас с опозданием до 3–8 часов, поэтому
+    считаем не «сколько минут назад», а от начала смены: иначе запасной зря работал вслед за Claude."""
+    t = datetime.fromtimestamp(now, timezone.utc)
+    starts = [(t - timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0).timestamp()
+              for d in (0, 1) for h in CLAUDE_HOURS_UTC]
+    start = max(x for x in starts if x <= now)
+    return any(r.get("who") == "claude" and r["t"] >= start - 15 * 60 for r in runs)
 
 
 class Unavailable(Exception):
@@ -202,6 +221,8 @@ SELECT_PROMPT = """Сегодня {today} (Ташкент). Ниже — отч�
   (на две тяжёлые — одна добрая), СНГ, Турция, Европа, Харамайн; потом важная политика;
 - не больше 2 на одну тему, рутину войны не бери; повторы из «Уже брали» — не бери;
 - ⭐ — модератор сам попросил: бери обязательно;
+- раздел «Интересно ли это»: спроси себя, перескажет ли это человек другу. Протокол, встречи без итогов и
+  очередные осуждения не бери; при равном интересе бери то, у чего есть видео или фото;
 - всего не больше {max_picks}; если достойных нет — пустой список.
 Для каждой: search — 2–4 ключевых слова НА ЯЗЫКЕ ЗАГОЛОВКА для поиска подтверждения в других лентах
 (имена, места), или "" если новость от официального источника и однозначная.
@@ -232,7 +253,7 @@ WRITE_PROMPT = """Сегодня {today} (Ташкент). Напиши пост
 Ответ — JSON:
 {{"skip": false, "tone": "good|hard", "emoji": "🇸🇦", "title": "...", "lead": "...", "body": "...",
  "hashtags": ["Тема"], "basis": "✅/ℹ️/⚠️ на чём основана новость", "safe": false, "check_note": "",
- "importance": 3, "elite": false, "live": false, "tech": ""}}
+ "importance": 3, "interest": 3, "elite": false, "live": false, "tech": ""}}
 skip: true — только если непонятно, что произошло, или новость против позиции канала.
 
 НОВОСТЬ
@@ -247,6 +268,7 @@ skip: true — только если непонятно, что произошл
 CHECK_PROMPT = """Ты — строгий выпускающий редактор. Сверь черновик поста с источником и правилами канала.
 Проверь по пунктам:
 1. Каждый факт, цифра, имя, дата, место и цитата в посте ЕСТЬ в источнике и переведены точно.
+   Отдельно проверь СВЯЗИ: кто что сделал, что к чему относится, что когда случилось, направление («в сторону», «над»).
    Ничего не добавлено, не преувеличено и не смягчено. Ошибки перевода исправь.
 2. Позиция канала: нет восхваления Ирана, шиитов, хуситов, ХАМАС, ихвана, ИГИЛ; их заявления — как их заявления.
    Израиль на палестинских землях, в Сирии и Ливане — «израильские оккупанты»/«армия оккупантов».
@@ -297,8 +319,13 @@ def hits_text(words, item):
                      for x in hits) or "(ничего похожего не нашлось)"
 
 
-def write_post(chain, item, pick, sys_prompt, log=print):
-    """Статья → пост → самопроверка. → (пост, модель) или (None, причина)."""
+def check_chain(s, chain):
+    """Кто проверяет перевод: V4 Pro (или та же модель, если /check self), дальше — запасные."""
+    return list(dict.fromkeys(([CHECKER] if s.get("ai_check", "pro") == "pro" else []) + chain))
+
+
+def write_post(chain, item, pick, sys_prompt, log=print, checkers=None):
+    """Статья → пост → проверка другой моделью. → (пост, модель) или (None, причина)."""
     it = bot.fetch_article(item)
     hits = hits_text(pick.get("search", ""), it)
     video = ("есть, бот приложит" if it.get("video") else
@@ -311,7 +338,7 @@ def write_post(chain, item, pick, sys_prompt, log=print):
     if not isinstance(post, dict) or post.get("skip") or not post.get("title") or not (post.get("body") or post.get("lead")):
         return None, f"пропустил: {it['title'][:70]}"
     try:
-        chk, _ = ask(chain, sys_prompt, CHECK_PROMPT.format(
+        chk, _ = ask(checkers or chain, sys_prompt, CHECK_PROMPT.format(
             hits=hits, post=json.dumps(post, ensure_ascii=False, indent=1), **src))
         if chk.get("verdict") == "skip":
             return None, f"самопроверка сняла: {it['title'][:60]} — {'; '.join(chk.get('problems', []))[:120]}"
@@ -394,9 +421,8 @@ def main(args):
         return print("Режим «только Claude» (/editor claude) — запасной редактор не нужен.")
     bot.editor_store()
     if not force and mode == "auto":
-        last = [r for r in bot.editor_runs() if r.get("who") == "claude"]
-        if last and bot.NOW - last[-1]["t"] < CLAUDE_GRACE_MIN * 60:
-            return print(f"Claude брал новости {int((bot.NOW - last[-1]['t']) // 60)} мин назад — запасной не нужен.")
+        if claude_came(bot.editor_runs(), bot.NOW):
+            return print("Claude в эту смену уже брал новости — запасной не нужен.")
     chain = chain_of(s)
     alive = ping(chain)
     if not alive:
@@ -454,7 +480,7 @@ def produce(items, picks, s, chain, sys_prompt):
         log = lambda *a: logs.append(" ".join(map(str, a)))
         i = p["index"]
         try:
-            post, who = write_post(chain, items[i], p, sys_prompt, log)
+            post, who = write_post(chain, items[i], p, sys_prompt, log, check_chain(s, chain))
             if post:
                 check_media(i, items[i], post, log)
                 post["index"] = i

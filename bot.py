@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from urllib.parse import quote, urlparse
@@ -379,6 +380,10 @@ DEFAULT_SETTINGS = {
     # запасной ИИ сам; "claude" — только Claude; "backup" — всегда запасной ИИ (autoeditor.py)
     "editor": "auto",
     "ai_model": "",           # главная модель запасного редактора ("" — по умолчанию, см. autoeditor.py)
+    "ai_check": "pro",        # кто проверяет перевод запасного редактора: "pro" — DeepSeek V4 Pro, "self" — сама модель
+    "need_media": True,       # новость без фото и видео не присылать (кроме главных, важность 5, и добрых о КСА)
+    "eyes": True,             # замазывать глаза людей на фото (видео не трогаем)
+    "per_batch": 10,          # сколько самых интересных черновиков присылать за раз (0 — все); доброе о КСА — сверх
     "backup_auto": False,     # черновики запасного ИИ автопилот сам не публикует — только через модератора
 }
 FLOW_MIN = {"all": 1, "normal": 3, "live": 4, "top": 4, "elite": 5}
@@ -942,12 +947,15 @@ HELP = """<b>Команды бота</b>
 /alt on · /alt off — чередовать тяжёлые и добрые в канале (по журналу опубликованного)
 /sources arab on|off — арабский мир только из доверенных (саудовские, официальные агентства)
 /sources world on|off — по миру только авторитетные издания (без жёлтой прессы)
+/media on|off — без фото и видео не присылать · /limit 10 — сколько самых интересных за раз (0 — все)
+/eyes on|off — замазывать глаза людей на фото
 Повторы за 5 дней бот отсеивает сам: не присылает и не публикует.
 
 <b>ИИ-редактор</b> (кто пишет черновики)
 /editor auto — Claude, а если он не пришёл (кончилась подписка, лимиты) — запасной ИИ сам
 /editor claude — только Claude · /editor backup — всегда запасной ИИ
 /model — список моделей запасного редактора · /model deepseek — выбрать
+/check pro — перевод проверяет DeepSeek V4 Pro · /check self — та же модель сама (дешевле)
 
 <b>Доступ</b> (меняет только владелец)
 /users — кто может управлять ботом
@@ -1061,6 +1069,20 @@ def handle_command(state, text, quiet=False, owner=True, who=None, reply=None):
         if not quiet:
             return say("🧠 Запасной редактор: " + autoeditor.model_label(s.get("ai_model") or autoeditor.DEFAULT_CHAIN[0]))
         return
+    elif cmd in ("/check", "/проверка"):
+        if arg not in ("pro", "self"):
+            return say("Кто проверяет перевод запасного редактора: <code>/check pro</code> — DeepSeek V4 Pro "
+                       "(точнее, ~2 цента за пост); <code>/check self</code> — та же модель сама (~0,4 цента)")
+        s["ai_check"] = arg
+    elif cmd in ("/media", "/фото", "/eyes", "/глаза"):
+        if arg not in ("on", "off"):
+            return say("<code>/media on</code> — не присылать новости без фото и видео (кроме самых главных); "
+                       "<code>/eyes on</code> — замазывать глаза людей на фото; <code>off</code> — выключить")
+        s["need_media" if cmd in ("/media", "/фото") else "eyes"] = arg == "on"
+    elif cmd in ("/limit", "/лимит"):
+        if not arg.isdigit():
+            return say("<code>/limit 10</code> — присылать до 10 самых интересных за раз; <code>/limit 0</code> — все")
+        s["per_batch"] = int(arg)
     elif cmd == "/wm":
         if arg not in ("on", "off"):
             return say(f"Пример: <code>{cmd} on</code> или <code>{cmd} off</code>")
@@ -1330,6 +1352,9 @@ def status_text(state):
             f"Чередование тяжёлых и добрых: {'вкл' if s.get('alternate', True) else 'выкл'}\n"
             f"Арабский мир: {'только доверенные' if s.get('arab_trusted') else 'все издания'} · "
             f"мир: {'только авторитетные' if s.get('world_reputable') else 'все издания'}\n"
+            f"Без фото и видео: {'не присылать' if s.get('need_media', True) else 'присылать'} · "
+            f"глаза на фото: {'замазывать' if s.get('eyes', True) else 'не трогать'} · "
+            f"за раз: {s.get('per_batch', 10) or 'все'}\n"
             f"ИИ-редактор: {editor_name(s)}\n"
             f"Последние посты: {''.join('🔴' if x['tone'] == 'hard' else '🟢' for x in state.get('published_log', [])[-8:]) or '—'}\n"
             f"За сутки отсеяно повторов: {sum(NOW - x['t'] < 86400 for x in state.get('dupes', []))}, "
@@ -1992,6 +2017,93 @@ def publish_one(state, mid, item):
 
 # ---------------------- дежурный: приём черновиков ----------------------
 
+def shorten(text, limit=1024):
+    """Готовый текст поста — до лимита подписи: убирает последние фразы из разворачиваемой цитаты."""
+    while visible_len(text) > limit:
+        m = re.search(r"<blockquote expandable>(.*?)</blockquote>", text, re.S)
+        sents = re.split(r"(?<=[.!?…])\s+", m.group(1)) if m else []
+        if len(sents) < 2:
+            break
+        text = text[:m.start(1)] + " ".join(sents[:-1]) + text[m.end(1):]
+    return text
+
+
+def attach_photo(state, e, search=True):
+    """Готовит фото черновика: e["photo_data"] — jpeg с замазанными глазами и ауратом (или None).
+    Фото у новости нет или не скачалось — ищет подходящее в других изданиях (photos.py)."""
+    e["photo_data"] = None
+    if DRY_RUN and not search:
+        return
+    import photos
+    eyes = state["settings"].get("eyes", True)
+    if e.get("image") and (data := download(e["image"], 9)):
+        try:
+            if e.get("blur"):
+                data = blur_regions(data, e["blur"])
+            e["photo_data"] = photos.ready(data, eyes)
+        except Exception as err:       # не замазали — оригинал не показываем
+            print("Фото не подготовлено:", repr(err)[:200])
+    if e["photo_data"] or e.get("video") or not search:
+        return
+    try:
+        news = clean(re.sub(r"<[^>]+>", " ", e["text"].split("<i>")[0]))
+        found = photos.pick_photo(news, e.get("title_src") or title_of(e["text"]))
+        if not found:
+            return
+        text = e["text"]
+        if not found["exact"]:         # честно говорим читателю, что снято в другое время
+            text = text.replace("</i>", " · 📷 Фото из архива</i>", 1)
+        text = shorten(text)
+        if visible_len(text) > 1024:
+            return
+        e.update(photo_data=photos.ready(found["data"], eyes), text=text, safe=False)
+        e["tech"] = "\n".join(x for x in (e.get("tech"), f"• 🖼 Фото нашёл поиском, глянь, подходит ли: {found['page']}\n"
+                                          f"  ({found['why']})") if x)
+    except Exception as err:
+        print("Поиск фото не удался:", repr(err)[:200])
+
+
+KSA_TAGS = re.compile(r"#(Саудовск\w*|КСА|Харамайн|Мекка|Медина|Кааба|Хадж|Умра|МасджидальХарам)"
+                      r"|Саудовск|Королевств[оауе]м?\b|корол[ья] Сал[ья]?ман|Харамайн", re.I)
+
+
+def ksa_good(e):
+    """Добрые новости о Королевстве и Харамайне не отсеиваем — просьба владельца."""
+    return e.get("tone") != "hard" and bool(KSA_TAGS.search(re.sub(r"<i>.*?</i>", "", e.get("text") or "")))
+
+
+def best_drafts(state, drafts):
+    """Фото каждому черновику, потом — самые интересные (не больше per_batch).
+    Заказанное модератором, главное (важность 5) и доброе о КСА — всегда, сверх этого числа."""
+    s = state["settings"]
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(lambda e: attach_photo(state, e), drafts))
+
+    def hold(e, why):
+        state["held"].append({"t": NOW, "title": title_of(e["text"]), "importance": e.get("importance", 3), "why": why})
+        print(f"Не присылаю ({why}): «{title_of(e['text'])}»")
+
+    def score(e):
+        return (e.get("interest") or 3) + e.get("importance", 3) + bool(e.get("live")) \
+            + (2 if e.get("video") else 1 if e.get("photo_data") else 0)
+
+    keep, rest = [], []
+    for e in drafts:
+        must = e.get("manual") or "safe" not in e or e.get("importance", 3) >= 5
+        if must or ksa_good(e):
+            keep.append(e)
+        elif s.get("need_media", True) and not (e.get("video") or e["photo_data"] or e.get("media_link")):
+            hold(e, "нет фото и видео")
+        else:
+            rest.append(e)
+    limit = s.get("per_batch", 10) or len(drafts)
+    rest.sort(key=score, reverse=True)
+    for e in rest[limit:]:
+        hold(e, "есть интереснее")
+    chosen = {id(e) for e in keep + rest[:limit]}
+    return [e for e in drafts if id(e) in chosen]     # порядок «добрая — тяжёлая» сохраняем
+
+
 def send_draft(state, e):
     """Отправляет черновик в группу модерации и запоминает его.
     e: text, link, image, video, tone, safe, note."""
@@ -2002,15 +2114,9 @@ def send_draft(state, e):
     wm = state["settings"]["wm"]
     chat = work_chat(state)          # группа «Модер» или личка — по настройке
     base = {"chat_id": chat, "parse_mode": "HTML"}
-    text, image, video, msg = e["text"], e.get("image"), e.get("video"), None
-    blurred = None
-    if image and e.get("blur"):
-        data = None if DRY_RUN else download(image, 9)
-        try:
-            blurred = blur_regions(data, e["blur"]) if data else None
-        except Exception as err:
-            print("Не смог замазать фото:", err)
-        image = None     # оригинал без замазки не показываем — ни фото, ни превью ссылки
+    if "photo_data" not in e:
+        attach_photo(state, e, search=False)
+    text, photo, video, msg = e["text"], e["photo_data"], e.get("video"), None
 
     if visible_len(text) <= 1024:   # лимит подписи к фото/видео
         kb = keyboard({**d, "media": True}, "pending", wm)
@@ -2019,20 +2125,12 @@ def send_draft(state, e):
             if not msg and not DRY_RUN and (data := download(video, 49)):
                 msg = tg("sendVideo", files={"video": ("video.mp4", data)}, caption=text,
                          supports_streaming=True, reply_markup=kb, **base)
-        if not msg and blurred:
-            msg = tg("sendPhoto", files={"photo": ("photo.jpg", blurred)}, caption=text, reply_markup=kb, **base)
-        if not msg and image:
-            msg = tg("sendPhoto", photo=image, caption=text, reply_markup=kb, **base)
-            if not msg and not DRY_RUN and (data := download(image, 9)):
-                # Некоторые сайты не отдают картинку серверам Telegram — качаем сами
-                msg = tg("sendPhoto", files={"photo": ("photo.jpg", data)}, caption=text,
-                         reply_markup=kb, **base)
+        if not msg and photo:    # только готовый файл (глаза и аурат замазаны), ссылку на оригинал не шлём
+            msg = tg("sendPhoto", files={"photo": ("photo.jpg", photo)}, caption=text, reply_markup=kb, **base)
     if msg:
         d["media"] = True
     else:
-        preview = ({"url": image, "prefer_large_media": True, "show_above_text": True}
-                   if image else {"is_disabled": True})
-        msg = tg("sendMessage", text=text, link_preview_options=preview,
+        msg = tg("sendMessage", text=text, link_preview_options={"is_disabled": True},
                  reply_markup=keyboard(d, "pending", wm), **base)
     if msg:
         d["snap"] = snapshot(msg) if not DRY_RUN else {"kind": "text", "text": text, "entities": []}
@@ -2080,7 +2178,7 @@ def ingest_inbox(state):
     for name, drafts in inbox_files():
         if name in state["inbox_done"]:
             continue
-        for e in screen_drafts(state, drafts):
+        for e in best_drafts(state, screen_drafts(state, drafts)):
             if send_draft(state, e):
                 sent += 1
                 time.sleep(2)
@@ -2180,6 +2278,11 @@ def screen_drafts(state, drafts):
         auto_made = not e.get("manual") and "safe" in e
         if auto_made and not flow_pass(flow, e):
             state["held"].append({"t": now_t, "title": title_of(e["text"]), "importance": e.get("importance", 3)})
+            continue
+        if auto_made and flow != "all" and (e.get("interest") or 3) <= 2 and e.get("importance", 3) < 5 \
+                and not ksa_good(e):
+            state["held"].append({"t": now_t, "title": title_of(e["text"]), "importance": e.get("importance", 3),
+                                  "why": "скучная"})
             continue
         topic = topic_of(e["text"])
         if auto_made and flow != "all" and topic and counts.get(topic, 0) >= TOPIC_CAP \
@@ -2525,13 +2628,21 @@ BAD_IMAGE = re.compile(r"news\.google|gstatic|googleusercontent|logo|placeholder
 MIN_IMAGE_WIDTH = 600   # картинки меньше — размытые, не берём
 
 
+def bad_image(url):
+    """Логотип или заглушка. Слова ищем только в имени файла: папка /sites/default/files/ есть у всех сайтов
+    на Drupal, и раньше из-за неё терялись нормальные фото."""
+    parts = urlparse(url)
+    return bool(re.search(r"news\.google|gstatic|googleusercontent", parts.netloc, re.I)
+                or BAD_IMAGE.search(parts.path.rsplit("/", 1)[-1]))
+
+
 def best_image(*urls):
     """Самая крупная нормальная картинка из кандидатов (не меньше MIN_IMAGE_WIDTH).
     Нет хорошей — None: тогда новость уйдёт без фото."""
     from PIL import Image
     best, best_w = None, 0
     for url in dict.fromkeys(u for u in urls if u):
-        if BAD_IMAGE.search(url):
+        if bad_image(url):
             continue
         data = download(url, 9)
         try:
@@ -2567,7 +2678,8 @@ def make_entry(item, post):
     text = fit_text(post, item["link"]) if (image or video) else build_text(post, item["link"])
     return {"text": text, "link": item["link"], "media_link": media_link,
             "image": image, "video": video, "blur": blur if image else [],
-            "tone": post.get("tone", ""), "safe": safe,
+            "tone": post.get("tone", ""), "safe": safe, "title_src": (item.get("title") or "")[:250],
+            "interest": interest_of(post),
             "note": post.get("check_note", ""), "trusted": item.get("source") in TRUSTED_SOURCES,
             "importance": importance_of(post), "elite": bool(post.get("elite")), "live": bool(post.get("live")),
             "tech": "\n".join(f"• {t}" for t in tech)}
@@ -2625,6 +2737,13 @@ def blur_regions(data, boxes):
     out = BytesIO()
     img.save(out, "JPEG", quality=90)
     return out.getvalue()
+
+
+def interest_of(post):
+    try:
+        return max(1, min(5, int(post.get("interest"))))
+    except (TypeError, ValueError):
+        return None      # редактор не поставил — не отсеиваем
 
 
 def importance_of(post):
