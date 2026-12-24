@@ -37,6 +37,8 @@ import feedparser
 import requests
 import trafilatura
 
+import strategy
+
 os.chdir(os.path.dirname(os.path.abspath(__file__)))   # все файлы — рядом с bot.py
 
 # ================== НАСТРОЙКИ (меняй здесь) ==================
@@ -352,6 +354,7 @@ TZ = timezone(timedelta(hours=5))   # часовой пояс канала (Та
 
 # Начальные значения — потом меняются командами в группе модерации
 DEFAULT_SETTINGS = {
+    "strategy": strategy.DEFAULT,   # стратегия канала — папка в strategies/ (команда /strategy)
     "night": [23, 7],   # ночь: модераторы спят. Обычная очередь ждёт утра,
                         # выходят только отложенные и (если /auto on) проверенные
     "gap": 0,           # минут между постами, одобренными вручную (0 — сразу)
@@ -527,7 +530,11 @@ def load_state():
                          ("last_publish", 0), ("last_tone", ""), ("last_collect", 0),
                          ("inbox_done", []), ("published_log", []), ("dupes", []), ("held", [])):
         state.setdefault(key, default)
-    state["settings"] = {**DEFAULT_SETTINGS, **state.get("settings", {})}
+    old = state.get("settings", {})
+    state["settings"] = {**DEFAULT_SETTINGS, **old}
+    if old and "strategy" not in old:       # первый запуск с папками стратегий: прежнюю запоминаем, включаем новую
+        state["settings"]["strategy"] = strategy.BEFORE
+        strategy.switch(state["settings"], strategy.DEFAULT)
     return state
 
 
@@ -949,6 +956,7 @@ HELP = """<b>Команды бота</b>
 /sources world on|off — по миру только авторитетные издания (без жёлтой прессы)
 /media on|off — без фото и видео не присылать · /limit 10 — сколько самых интересных за раз (0 — все)
 /eyes on|off — замазывать глаза людей на фото
+/strategy — стратегии канала · /strategy 1 — вернуться к старой · /strategy 2 — новая
 Повторы за 5 дней бот отсеивает сам: не присылает и не публикует.
 
 <b>ИИ-редактор</b> (кто пишет черновики)
@@ -1084,6 +1092,18 @@ def handle_command(state, text, quiet=False, owner=True, who=None, reply=None):
         if not arg.isdigit():
             return say("<code>/limit 10</code> — присылать до 10 самых интересных за раз; <code>/limit 0</code> — все")
         s["per_batch"] = int(arg)
+    elif cmd in ("/strategy", "/стратегия"):
+        name = strategy.find(arg)
+        if not name:
+            rows = "\n".join(("• " if n == strategy.current(s) else "  ") + strategy.title({"strategy": n})
+                             for n in strategy.names())
+            return say(f"🧭 <b>Стратегии канала</b> (• — включена):\n{rows}\n\nПереключить: <code>/strategy 1</code>")
+        if name != strategy.current(s):
+            strategy.switch(s, name)
+        if not quiet:
+            say(f"🧭 Включена стратегия {strategy.title(s)}.\nНовые черновики пойдут по ней, "
+                "уже присланные не меняются.")
+        return
     elif cmd == "/wm":
         if arg not in ("on", "off"):
             return say(f"Пример: <code>{cmd} on</code> или <code>{cmd} off</code>")
@@ -1219,17 +1239,18 @@ BOT_COMMANDS = [("menu", "Панель управления кнопками"), 
                 ("private", "Работа в личке: on / off"), ("drafts", "Куда черновики: group / private"),
                 ("flow", "Что присылать: all / normal / live / top / elite"), ("alt", "Чередовать тяжёлые и добрые: on / off"),
                 ("sources", "Источники: arab on|off, world on|off"),
-                ("editor", "Кто пишет черновики: auto / claude / backup"), ("model", "Модель запасного ИИ")]
+                ("editor", "Кто пишет черновики: auto / claude / backup"), ("model", "Модель запасного ИИ"),
+                ("strategy", "Стратегия канала: 1 / 2")]
 
 
 def register_commands(state):
     """Список команд в меню «/» в группе модерации (один раз на версию)."""
-    if state.get("commands_v") == 4 or not MOD_CHAT_ID:
+    if state.get("commands_v") == 5 or not MOD_CHAT_ID:
         return
     cmds = [{"command": c, "description": d} for c, d in BOT_COMMANDS]
     if tg("setMyCommands", commands=cmds, scope={"type": "chat", "chat_id": MOD_CHAT_ID}) is not None:
         tg("setMyCommands", commands=cmds, scope={"type": "all_private_chats"})
-        state["commands_v"] = 4
+        state["commands_v"] = 5
 
 
 ACCESS_COMMANDS = ("/allow", "/deny", "/access", "/private", "/drafts", "/users")
@@ -1343,6 +1364,7 @@ def status_text(state):
                   for m, d in state["drafts"].items())
     night = f"{s['night'][0]}:00–{s['night'][1]}:00" if s.get("night") else "выключена"
     return (f"⚙️ <b>Настройки</b>\n"
+            f"🧭 Стратегия: {strategy.title(s)}\n"
             f"Публикации: {'⏸ на паузе' if s['paused'] else '▶️ идут'}\n"
             f"Ночь: {night}\n"
             f"Автопилот (проверенные — сразу): "
@@ -1642,13 +1664,16 @@ def triage(state, force=False):
     items, _ = gather("triage_seen.json", settings=state["settings"])
 
     pool = [x for x in read_json("pool.json", []) if NOW - x["t"] < 8 * 3600]   # для перепроверки
-    pool += [{"title": it["title"], "source": it["source"], "link": it["link"], "t": NOW} for it in items]
+    pool += [{"title": it["title"], "source": it["source"], "link": it["link"], "t": NOW,
+              **({"video": True} if it.get("video") or it.get("video_big") else {})} for it in items]
     write_json("pool.json", pool[-2000:])
     if not items:
         state["triage_ok"] = NOW
         return
 
-    rules = open("rules.md", encoding="utf-8").read()
+    rules = strategy.rules(state["settings"])
+    task = TRIAGE_PROMPT.replace("\nОтветь ТОЛЬКО JSON", strategy.add(state["settings"], "triage").replace("{", "{{")
+                                 .replace("}", "}}") + "\nОтветь ТОЛЬКО JSON", 1)
     picks, who = [], ""
     try:
         for start in range(0, len(items), 120):   # порциями, чтобы модель не запуталась
@@ -1658,7 +1683,7 @@ def triage(state, force=False):
                                  + f"{it['title']}" + (f" — {it['summary'][:150]}" if it["summary"] else "")
                                  for it in part)
             msg, who = glm([{"role": "system", "content": rules},
-                            {"role": "user", "content": TRIAGE_PROMPT.format(items=listing)}])
+                            {"role": "user", "content": task.format(items=listing)}])
             picks += parse_json(msg.get("content")).get("picks", [])
     except GLMUnavailable as e:
         print("GLM недоступен:", e)
@@ -2047,7 +2072,7 @@ def attach_photo(state, e, search=True):
     if e["photo_data"] or e.get("video") or not search:
         return
     try:
-        news = clean(re.sub(r"<[^>]+>", " ", e["text"].split("<i>")[0]))
+        news = clean(re.sub(r"<[^>]+>", " ", e["text"].replace(EARLY_NOTE, "").split("<i>")[0]))
         found = photos.pick_photo(news, e.get("title_src") or title_of(e["text"]))
         if not found:
             return
@@ -2234,6 +2259,9 @@ def make_idf(titles):
 DUP_SURE = 0.8               # так похожи — точно повтор (проверено на заголовках канала за 5 дней)
 
 
+FOLLOW_UP = re.compile(r"^(не\s+)?подтвердил(ось|ась|ся|ись)", re.I)   # итог по «первым сообщениям» — не повтор
+
+
 def similar_taken(state, titles, low=0.45):
     """Для каждого заголовка — похожие из взятого за 5 дней (и из этой же пачки): [(сходство, заголовок)]."""
     taken = taken_titles(state)
@@ -2241,6 +2269,8 @@ def similar_taken(state, titles, low=0.45):
     out = []
     for i, t in enumerate(titles):
         pool = taken + [(x, "draft") for x in titles[:i]]
+        if FOLLOW_UP.match(t):
+            pool = [(x, k) for x, k in pool if FOLLOW_UP.match(x)]
         near = sorted(((similarity(t, x, idf), x) for x, _ in pool), reverse=True)[:3]
         out.append([(round(v, 2), x) for v, x in near if v >= low])
     return out
@@ -2469,7 +2499,8 @@ def gather(seen_path, mark=True, settings=None):
     cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_AGE_HOURS)
     search_cutoff = datetime.now(timezone.utc) - timedelta(hours=SEARCH_MAX_AGE_HOURS)
     items = []
-    for name, url in FEEDS:
+    skip = strategy.conf(s).get("skip", {})
+    for name, url in FEEDS + [tuple(f) for f in strategy.conf(s)["feeds"]]:
         if s.get("arab_trusted") and name in ARAB_OTHER:
             continue   # арабский мир — только из доверенных
         try:
@@ -2480,7 +2511,7 @@ def gather(seen_path, mark=True, settings=None):
         limit = PER_FEED_OVERRIDE.get(name, PER_FEED_TRUSTED if name in TRUSTED_SOURCES else PER_FEED)
         only_reputable = name.startswith(WORLD_SEARCH) and s.get("world_reputable")
         taken = 0
-        for e in entries if only_reputable else entries[:limit]:   # фильтр отсеивает многое — смотрим глубже
+        for e in entries if only_reputable or name in skip else entries[:limit]:   # фильтр отсеивает многое — смотрим глубже
             if taken >= limit:
                 break
             link = e["link"]
@@ -2490,6 +2521,8 @@ def gather(seen_path, mark=True, settings=None):
                 continue
             if only_reputable and not reputable(e.get("href")):
                 continue   # из общих поисков — только авторитетные издания
+            if name in skip and re.search(skip[name], e["title"]):
+                continue   # речи и цитаты политиков — нужны только события
             taken += 1
             known.add(link)
             seen["links"].append(link)
@@ -2586,6 +2619,10 @@ def fetch_article(item):
     return item
 
 
+# свежая неподтверждённая новость: пометка сразу под заголовком, чтобы её не приняли за факт
+EARLY_NOTE = "⏱ <u>Первые сообщения, пока не подтверждены: могут оказаться неверными</u>"
+
+
 def build_text(post, link):
     """Заголовок, коротко главное (lead), подробности — в разворачиваемой цитате, пометка, хэштеги, подвал.
     Без lead — по-старому: заголовок и текст."""
@@ -2601,6 +2638,7 @@ def build_text(post, link):
     else:
         main = [html.escape(lead or body)]
     parts = [f"{post.get('emoji') or '🕌'} <b>{html.escape(post['title'])}</b>",
+             EARLY_NOTE if post.get("early") is True else "",
              *main, f"<i>{html.escape(basis)}</i>" if basis else "",
              " ".join("#" + t for t in tags if t), footer]
     return "\n\n".join(p for p in parts if p)
@@ -2662,7 +2700,9 @@ def make_entry(item, post):
     image = None if post.get("photo") is False else best_image(item.get("page_image"), item.get("image"))
     video = None if post.get("video") is False else item.get("video")
     blur = [b for b in post.get("blur") or [] if isinstance(b, (list, tuple)) and len(b) == 4]
-    safe = bool(post.get("safe"))
+    if item.get("source") in strategy.conf(source_settings())["unofficial"]:
+        post["early"] = True             # неофициальный источник: пометка читателю обязательна, что бы ни решил редактор
+    safe = bool(post.get("safe")) and post.get("early") is not True
     if post.get("video") is False and item.get("video"):
         tech.append(f"🫣 Видео не прикрепил (аурат). Оригинал: {item['link']}")
     media_link = None   # видео/фото из Telegram, которое бот не смог взять сам — пришлём ссылку под черновиком
@@ -2923,7 +2963,8 @@ def cmd_search(words):
     state_pull()
     hits = search_hits(words)
     for x in hits:
-        print(f"({x['source']}{' ✓' if x['source'] in TRUSTED_SOURCES else ''}) {x['title']}  {x['link']}")
+        print(f"{'🎬 ' if x.get('video') else ''}({x['source']}{' ✓' if x['source'] in TRUSTED_SOURCES else ''}) "
+              f"{x['title']}  {x['link']}")
     if not hits:
         print("Ничего похожего не нашлось.")
 
@@ -3007,7 +3048,13 @@ def cmd_send(path):
         if not (0 <= i < len(items)) or not post.get("title") or not (post.get("body") or post.get("lead")):
             print("Пропускаю, нет нужных полей:", post)
             continue
-        entries.append({**make_entry(fetch_article(items[i]), post), "manual": bool(items[i].get("priority"))})
+        item, j = fetch_article(items[i]), post.get("video_from")
+        if isinstance(j, int) and 0 <= j < len(items) and j != i and not item.get("video") \
+                and (video := fetch_article(items[j]).get("video")):
+            item = {**item, "video": video, "video_big": None}
+            post = {**post, "safe": False, "tech": "; ".join(x for x in (
+                post.get("tech"), f"видео взято из другой новости о том же, сверь: {items[j]['link']}") if x)}
+        entries.append({**make_entry(item, post), "manual": bool(items[i].get("priority"))})
         links.append(items[i].get("id_link") or items[i]["link"])
     push_entries(entries, links)
 
@@ -3126,7 +3173,7 @@ def ask_claude(client, prompt, schema, effort):
     output_config = {"format": {"type": "json_schema", "schema": schema}}
     if "haiku" not in MODEL:
         output_config["effort"] = effort
-    kwargs = dict(model=MODEL, max_tokens=16000, system=open("rules.md", encoding="utf-8").read(),
+    kwargs = dict(model=MODEL, max_tokens=16000, system=strategy.rules(source_settings()),
                   messages=[{"role": "user", "content": prompt}], output_config=output_config)
     try:
         if MODEL.startswith("claude-opus-5"):
@@ -3191,6 +3238,11 @@ def collect_api(state):
 
 def main():
     args = sys.argv[1:]
+    if args[:1] == ["strategy"]:
+        state_pull()
+        s = load_state()["settings"]
+        folder = f"strategies/{strategy.current(s)}"
+        return print(f"Включена стратегия {strategy.title(s)}\nЗадание: {folder}/zadanie.md\nПравила: {folder}/rules.md")
     if args[:1] == ["fetch"]:
         return cmd_fetch()
     if args[:1] == ["article"]:

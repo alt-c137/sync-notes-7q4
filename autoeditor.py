@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 import bot
+import strategy
 
 # ---------------------- модели ----------------------
 
@@ -214,7 +215,7 @@ def ask(chain, system, user, images=(), max_tokens=8000, effort=None):
 # ---------------------- задания моделям ----------------------
 
 def rules():
-    return open("rules.md", encoding="utf-8").read()
+    return strategy.rules(bot.source_settings())
 
 
 SYSTEM = ("Ты — опытный редактор русскоязычного новостного канала @ilm4_info. Строго соблюдай правила канала "
@@ -344,12 +345,14 @@ def write_post(chain, item, pick, sys_prompt, log=print, checkers=None):
                text=(it.get("text") or "(текст статьи не открылся — пиши коротко по заголовку и анонсу)")[:6000])
     post, who = ask(chain, sys_prompt, WRITE_PROMPT.format(
         today=today(), hits=hits, link=it["link"], video=video,
-        trusted=" ✓ (доверенный)" if it["source"] in bot.TRUSTED_SOURCES else "", **src), effort=EFFORT)
+        trusted=" ✓ (доверенный)" if it["source"] in bot.TRUSTED_SOURCES else "", **src)
+                    + strategy.add(bot.source_settings(), "write"), effort=EFFORT)
     if not isinstance(post, dict) or post.get("skip") or not post.get("title") or not (post.get("body") or post.get("lead")):
         return None, f"пропустил: {it['title'][:70]}"
     try:
         chk, _ = ask(checkers or chain, sys_prompt, CHECK_PROMPT.format(
-            hits=hits, post=json.dumps(post, ensure_ascii=False, indent=1), **src), effort=EFFORT)
+            hits=hits, post=json.dumps(post, ensure_ascii=False, indent=1), **src)
+                     + strategy.add(bot.source_settings(), "check"), effort=EFFORT)
         if chk.get("verdict") == "skip":
             return None, f"самопроверка сняла: {it['title'][:60]} — {'; '.join(chk.get('problems', []))[:120]}"
         if chk.get("verdict") == "fixed" and isinstance(chk.get("post"), dict) and chk["post"].get("title"):
@@ -446,9 +449,11 @@ def main(args):
     if not items:
         return print("Новых кандидатов нет.")
     sys_prompt = SYSTEM + rules()
+    limit = strategy.conf(s).get("max_picks", MAX_PICKS)
     report = bot.fetch_report(items, recent, mode_)
     try:
-        sel, _ = ask(chain, sys_prompt, SELECT_PROMPT.format(today=today(), max_picks=MAX_PICKS, report=report))
+        sel, _ = ask(chain, sys_prompt, SELECT_PROMPT.format(today=today(), max_picks=limit, report=report)
+                     + strategy.add(s, "select"))
     except Unavailable as e:
         return warn(s, f"⚠️ Запасной ИИ-редактор: отбор не удался — {e}")
     picks, used = [], set()
@@ -459,7 +464,7 @@ def main(args):
             picks.append(p)
     picks += [{"index": i, "tone": "", "search": ""} for i, it in enumerate(items)
               if it.get("priority") and i not in used]          # заказанное модератором — всегда
-    picks = picks[:MAX_PICKS + sum(bool(it.get("priority")) for it in items)]
+    picks = picks[:limit + sum(bool(it.get("priority")) for it in items)]
     print(f"Отобрано {len(picks)} из {len(items)}")
     produce(items, picks, s, chain, sys_prompt)
 
