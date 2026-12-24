@@ -380,7 +380,7 @@ DEFAULT_SETTINGS = {
     # запасной ИИ сам; "claude" — только Claude; "backup" — всегда запасной ИИ (autoeditor.py)
     "editor": "auto",
     "ai_model": "",           # главная модель запасного редактора ("" — по умолчанию, см. autoeditor.py)
-    "ai_check": "pro",        # кто проверяет перевод запасного редактора: "pro" — DeepSeek V4 Pro, "self" — сама модель
+    "ai_check": "flash",      # кто проверяет перевод запасного редактора: "flash" — вторая V4.1 Flash, "pro" — V4 Pro
     "need_media": True,       # новость без фото и видео не присылать (кроме главных, важность 5, и добрых о КСА)
     "eyes": True,             # замазывать глаза людей на фото (видео не трогаем)
     "per_batch": 10,          # сколько самых интересных черновиков присылать за раз (0 — все); доброе о КСА — сверх
@@ -955,7 +955,7 @@ HELP = """<b>Команды бота</b>
 /editor auto — Claude, а если он не пришёл (кончилась подписка, лимиты) — запасной ИИ сам
 /editor claude — только Claude · /editor backup — всегда запасной ИИ
 /model — список моделей запасного редактора · /model deepseek — выбрать
-/check pro — перевод проверяет DeepSeek V4 Pro · /check self — та же модель сама (дешевле)
+/check flash — перевод проверяет вторая DeepSeek V4.1 Flash (жёсткий критик) · /check pro — DeepSeek V4 Pro
 
 <b>Доступ</b> (меняет только владелец)
 /users — кто может управлять ботом
@@ -1070,9 +1070,10 @@ def handle_command(state, text, quiet=False, owner=True, who=None, reply=None):
             return say("🧠 Запасной редактор: " + autoeditor.model_label(s.get("ai_model") or autoeditor.DEFAULT_CHAIN[0]))
         return
     elif cmd in ("/check", "/проверка"):
-        if arg not in ("pro", "self"):
-            return say("Кто проверяет перевод запасного редактора: <code>/check pro</code> — DeepSeek V4 Pro "
-                       "(точнее, ~2 цента за пост); <code>/check self</code> — та же модель сама (~0,4 цента)")
+        if arg not in ("flash", "pro"):
+            return say("Кто проверяет перевод запасного редактора: <code>/check flash</code> — вторая DeepSeek V4.1 "
+                       "Flash как жёсткий критик (меньше цента за пост); <code>/check pro</code> — DeepSeek V4 Pro "
+                       "(дороже, медленнее)")
         s["ai_check"] = arg
     elif cmd in ("/media", "/фото", "/eyes", "/глаза"):
         if arg not in ("on", "off"):

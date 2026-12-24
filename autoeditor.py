@@ -44,7 +44,9 @@ MODELS = {
 }
 # Тест 24.12.2026 (6 свежих статей на арабском и русском + проверка чужих ошибок):
 #  V4.1 Flash пишет в 3 раза быстрее V4 Flash и сохраняет больше фактов, но свои смысловые ошибки видит не все;
-#  V4 Pro — самый точный, нашёл то, что V4.1 у себя пропустила, но медленный и дороже. Поэтому пишет V4.1, проверяет Pro.
+#  V4 Pro нашёл то, что V4.1 у себя пропустила, но он медленный, дороже и часто не отвечает (524).
+#  Идея владельца: V4.1 Flash с высоким усилием + вторая V4.1 Flash как жёсткий критик (3 известные ошибки, по 2 раза):
+#  критик high исправил 6 из 6; критик max — 3 из 6 (дважды не дал ответа, раз пропустил). Поэтому high, а не max.
 #  GLM 5.3 Flash придумала «задержаны» вместо «операция против» и слишком легко ставит safe.
 # По итогам теста 27.11.2026 (8 статей, 4 подложенные ошибки, отбор, 11 фото):
 #  DeepSeek V4 Flash — отбор 10/10, все ошибки исправила, ~$0.0013 за пост — лучшая цена/качество;
@@ -53,7 +55,9 @@ MODELS = {
 DEFAULT_CHAIN = ["commandcode:deepseek/deepseek-v4.1-flash", "commandcode:deepseek/deepseek-v4-flash",
                  "commandcode:z-ai/glm-5.3-flash", "commandcode:claude-haiku-5-5",
                  "openrouter:deepseek/deepseek-v4.1-flash"]
-CHECKER = "commandcode:deepseek/deepseek-v4-pro"     # сверяет перевод с источником (/check pro)
+CHECKERS = {"flash": "commandcode:deepseek/deepseek-v4.1-flash",     # жёсткий критик (/check flash)
+            "pro": "commandcode:deepseek/deepseek-v4-pro"}           # /check pro
+EFFORT = "high"              # сколько модель думает над переводом и проверкой (только DeepSeek); max хуже
 # Аурат: DeepSeek V4.1 Flash, GLM 5.3 Flash, Haiku — ни одного пропуска женщины на 11 фото
 VISION_CHAIN = ["commandcode:deepseek/deepseek-v4.1-flash", "commandcode:z-ai/glm-5.3-flash",
                 "commandcode:claude-haiku-5-5", "openrouter:deepseek/deepseek-v4.1-flash"]
@@ -92,8 +96,8 @@ def models_text(s):
                      f"{pin}/{pout}{' 👁' if vision else ''}")
     lines += ["", "<code>/model default</code> — по умолчанию. 👁 — видит фото (аурат проверяет "
               f"{model_label(VISION_CHAIN[0])}).",
-              f"Перевод проверяет: {model_label(CHECKER) if s.get('ai_check', 'pro') == 'pro' else 'та же модель'} "
-              "(<code>/check pro</code> · <code>/check self</code>).", "Ключи — в панели на ПК (блок «ИИ-редактор»)."]
+              f"Перевод проверяет: {model_label(check_chain(s, [])[0])} "
+              "(<code>/check flash</code> · <code>/check pro</code>).", "Ключи — в панели на ПК (блок «ИИ-редактор»)."]
     return "\n".join(lines)
 
 
@@ -121,7 +125,7 @@ class Unavailable(Exception):
     pass
 
 
-def call(spec, system, user, images=(), max_tokens=8000, timeout=240):
+def call(spec, system, user, images=(), max_tokens=8000, timeout=240, effort=None):
     """Один запрос к модели. images — пути к jpg. Возвращает текст ответа."""
     provider, model = spec.split(":", 1)
     base, env = PROVIDERS[provider]
@@ -145,9 +149,12 @@ def call(spec, system, user, images=(), max_tokens=8000, timeout=240):
         return "".join(b.get("text", "") for b in j.get("content", []) if b.get("type") == "text")
     content = user if not pics else [{"type": "text", "text": user}] + [
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in pics]
+    think = {}
+    if effort and model.startswith("deepseek/"):      # размышления тоже считаются в max_tokens — даём запас
+        think, max_tokens = {"reasoning_effort": effort}, max(max_tokens, 30000)
     r = requests.post(f"{base}/chat/completions", timeout=timeout,
                       headers={"Authorization": f"Bearer {key}"},
-                      json={"model": model, "max_tokens": max_tokens, "temperature": 0.2,
+                      json={"model": model, "max_tokens": max_tokens, "temperature": 0.2, **think,
                             "messages": [{"role": "system", "content": system},
                                          {"role": "user", "content": content}]})
     j = r.json() if r.content else {}
@@ -184,7 +191,7 @@ def parse(text):
 DEAD = set()
 
 
-def ask(chain, system, user, images=(), max_tokens=8000):
+def ask(chain, system, user, images=(), max_tokens=8000, effort=None):
     """По очереди моделям из chain, пока какая-то не ответит правильным JSON. → (ответ, spec)."""
     errors = []
     for spec in chain:
@@ -192,7 +199,7 @@ def ask(chain, system, user, images=(), max_tokens=8000):
             continue
         for attempt in range(2):
             try:
-                return parse(call(spec, system, user, images, max_tokens)), spec
+                return parse(call(spec, system, user, images, max_tokens, effort=effort)), spec
             except Unavailable as e:
                 errors.append(f"{model_label(spec)}: {e}")
                 if re.match(r"(401|402|403|404)", str(e)):   # нет денег, ключа или модели — дальше не пробуем
@@ -265,10 +272,13 @@ skip: true — только если непонятно, что произошл
 Текст статьи:
 {text}"""
 
-CHECK_PROMPT = """Ты — строгий выпускающий редактор. Сверь черновик поста с источником и правилами канала.
+CHECK_PROMPT = """Ты — ЖЁСТКИЙ КРИТИК. Черновик писал другой переводчик, и в нём почти наверняка есть ошибка смысла:
+твоя работа — её найти. Разбери черновик по фразам. К каждой фразе найди место в источнике и сверь: кто, что сделал,
+с кем, где, когда, сколько, направление («в сторону» или «над»), что к чему относится (одновременно с чем, из-за чего,
+в результате чего), факт это или чьё-то заявление, имена и названия мест. Пропуск, меняющий смысл, — тоже ошибка.
+Придирки к стилю и синонимам не пиши. Потом сверь пост с правилами канала.
 Проверь по пунктам:
 1. Каждый факт, цифра, имя, дата, место и цитата в посте ЕСТЬ в источнике и переведены точно.
-   Отдельно проверь СВЯЗИ: кто что сделал, что к чему относится, что когда случилось, направление («в сторону», «над»).
    Ничего не добавлено, не преувеличено и не смягчено. Ошибки перевода исправь.
 2. Позиция канала: нет восхваления Ирана, шиитов, хуситов, ХАМАС, ихвана, ИГИЛ; их заявления — как их заявления.
    Израиль на палестинских землях, в Сирии и Ливане — «израильские оккупанты»/«армия оккупантов».
@@ -320,8 +330,8 @@ def hits_text(words, item):
 
 
 def check_chain(s, chain):
-    """Кто проверяет перевод: V4 Pro (или та же модель, если /check self), дальше — запасные."""
-    return list(dict.fromkeys(([CHECKER] if s.get("ai_check", "pro") == "pro" else []) + chain))
+    """Кто проверяет перевод: вторая V4.1 Flash (или V4 Pro, если /check pro), дальше — запасные."""
+    return list(dict.fromkeys([CHECKERS.get(s.get("ai_check"), CHECKERS["flash"])] + chain))
 
 
 def write_post(chain, item, pick, sys_prompt, log=print, checkers=None):
@@ -334,12 +344,12 @@ def write_post(chain, item, pick, sys_prompt, log=print, checkers=None):
                text=(it.get("text") or "(текст статьи не открылся — пиши коротко по заголовку и анонсу)")[:6000])
     post, who = ask(chain, sys_prompt, WRITE_PROMPT.format(
         today=today(), hits=hits, link=it["link"], video=video,
-        trusted=" ✓ (доверенный)" if it["source"] in bot.TRUSTED_SOURCES else "", **src))
+        trusted=" ✓ (доверенный)" if it["source"] in bot.TRUSTED_SOURCES else "", **src), effort=EFFORT)
     if not isinstance(post, dict) or post.get("skip") or not post.get("title") or not (post.get("body") or post.get("lead")):
         return None, f"пропустил: {it['title'][:70]}"
     try:
         chk, _ = ask(checkers or chain, sys_prompt, CHECK_PROMPT.format(
-            hits=hits, post=json.dumps(post, ensure_ascii=False, indent=1), **src))
+            hits=hits, post=json.dumps(post, ensure_ascii=False, indent=1), **src), effort=EFFORT)
         if chk.get("verdict") == "skip":
             return None, f"самопроверка сняла: {it['title'][:60]} — {'; '.join(chk.get('problems', []))[:120]}"
         if chk.get("verdict") == "fixed" and isinstance(chk.get("post"), dict) and chk["post"].get("title"):
