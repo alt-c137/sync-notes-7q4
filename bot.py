@@ -382,6 +382,7 @@ DEFAULT_SETTINGS = {
     # ИИ-редактор (кто пишет черновики): "auto" — Claude, а если он не пришёл (кончилась подписка, лимиты) —
     # запасной ИИ сам; "claude" — только Claude; "backup" — всегда запасной ИИ (autoeditor.py)
     "editor": "auto",
+    "editor_until": 0,        # до какого времени держать "backup"; потом бот сам вернёт "auto" (0 — бессрочно)
     "ai_model": "",           # главная модель запасного редактора ("" — по умолчанию, см. autoeditor.py)
     "ai_check": "flash",      # кто проверяет перевод запасного редактора: "flash" — вторая V4.1 Flash, "pro" — V4 Pro
     "need_media": True,       # новость без фото и видео не присылать (кроме главных, важность 5, и добрых о КСА)
@@ -1066,6 +1067,7 @@ def handle_command(state, text, quiet=False, owner=True, who=None, reply=None):
                        "сам; <code>/editor claude</code> — только Claude; <code>/editor backup</code> — всегда "
                        "запасной ИИ. Модель: <code>/model</code>")
         s["editor"] = names[arg]
+        s["editor_until"] = 0
     elif cmd in ("/model", "/модель"):
         import autoeditor
         if not arg or arg == "list":
@@ -3239,6 +3241,14 @@ def collect_api(state):
 JOB_MINUTES = int(os.environ.get("JOB_MINUTES") or 15)   # сколько GitHub даёт одному запуску дежурного
 
 
+def editor_return(state):
+    """Срок «только запасной» вышел (сбросились лимиты Claude) — возвращаем обычный режим."""
+    s = state["settings"]
+    if s.get("editor_until") and time.time() >= s["editor_until"]:
+        s["editor"], s["editor_until"] = "auto", 0
+        print("Лимиты Claude сбросились — режим редактора снова auto.")
+
+
 def shift_editor(state):
     """Редактор в эту смену не пришёл (подписка Claude кончилась, GitHub пропустил запуск) — дежурный сам
     зовёт запасного и сразу присылает черновики. Не зависит от расписания editor.yml."""
@@ -3292,6 +3302,7 @@ def main():
     state_pull()
     state = load_state()
     try:
+        editor_return(state)
         process_updates(state)
         triage(state)
         ingest_inbox(state)
