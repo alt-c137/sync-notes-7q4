@@ -3236,6 +3236,29 @@ def collect_api(state):
 
 # ---------------------- запуск ----------------------
 
+JOB_MINUTES = int(os.environ.get("JOB_MINUTES") or 15)   # сколько GitHub даёт одному запуску дежурного
+
+
+def shift_editor(state):
+    """Редактор в эту смену не пришёл (подписка Claude кончилась, GitHub пропустил запуск) — дежурный сам
+    зовёт запасного и сразу присылает черновики. Не зависит от расписания editor.yml."""
+    if DRY_RUN or os.environ.get("GITHUB_WORKFLOW") != "News bot":
+        return
+    left = lambda: JOB_MINUTES - 1 - (time.time() - NOW) / 60     # минута — на установку перед нами
+    if left() < 7:
+        return print("До конца запуска мало времени — редактора позову в следующий раз.")
+    try:
+        import autoeditor
+        autoeditor.main([], state)
+        if left() > 3:
+            ingest_inbox(state)
+    except Exception as e:
+        print("Запасной редактор упал:", repr(e)[:300])
+    finally:
+        save_state(state)
+        state_push()
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ["strategy"]:
@@ -3279,6 +3302,7 @@ def main():
     finally:
         save_state(state)   # сохраняем даже если что-то упало посередине
         state_push()
+    shift_editor(state)
 
 
 if __name__ == "__main__":

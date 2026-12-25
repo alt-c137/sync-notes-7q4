@@ -64,8 +64,9 @@ VISION_CHAIN = ["commandcode:deepseek/deepseek-v4.1-flash", "commandcode:z-ai/gl
                 "commandcode:claude-haiku-5-5", "openrouter:deepseek/deepseek-v4.1-flash"]
 
 MAX_PICKS = 15               # сколько черновиков за один запуск
-CLAUDE_HOURS_UTC = (3, 8, 14)   # когда приходит Claude (08:00, 13:00, 19:00 по Ташкенту)
-WORKERS = 4                  # сколько новостей пишем одновременно
+SHIFTS_UTC = (2, 5, 8, 11, 14, 17)   # смены редактора: 07, 10, 13, 16, 19 и 22 часа по Ташкенту
+CLAUDE_WAIT_MIN = 20             # столько ждём Claude в начале смены (если он вообще приходит)
+WORKERS = 6                  # сколько новостей пишем одновременно
 USAGE = {}                   # spec: [токены на входе, на выходе]
 
 
@@ -112,14 +113,27 @@ def has_key(spec):
     return provider in PROVIDERS and bool(os.environ.get(PROVIDERS[provider][1]))
 
 
-def claude_came(runs, now):
-    """Приходил ли Claude в последнюю свою смену. GitHub запускает нас с опозданием до 3–8 часов, поэтому
-    считаем не «сколько минут назад», а от начала смены: иначе запасной зря работал вслед за Claude."""
+def shift_start(now):
     t = datetime.fromtimestamp(now, timezone.utc)
-    starts = [(t - timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0).timestamp()
-              for d in (0, 1) for h in CLAUDE_HOURS_UTC]
-    start = max(x for x in starts if x <= now)
-    return any(r.get("who") == "claude" and r["t"] >= start - 15 * 60 for r in runs)
+    return max(x for x in ((t - timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0).timestamp()
+                           for d in (0, 1) for h in SHIFTS_UTC) if x <= now)
+
+
+def shift_free(runs, now, mode="auto"):
+    """Нужен ли сейчас запасной. GitHub запускает нас когда попало (опоздания до 8 часов, бывает и пропуск),
+    поэтому считаем не «минут назад», а смотрим, был ли редактор в ТЕКУЩУЮ смену. → (нужен, почему)."""
+    start = shift_start(now)
+    who = {r.get("who") for r in runs if r["t"] >= start - 15 * 60}
+    if "backup" in who:
+        return False, "Запасной в эту смену уже работал."
+    if mode == "backup":
+        return True, ""
+    if "claude" in who:
+        return False, "Claude в эту смену уже брал новости — запасной не нужен."
+    claude_alive = any(r.get("who") == "claude" and now - r["t"] < 26 * 3600 for r in runs)
+    if claude_alive and now - start < CLAUDE_WAIT_MIN * 60:
+        return False, "Смена только началась — жду Claude."
+    return True, ""
 
 
 class Unavailable(Exception):
@@ -416,14 +430,20 @@ def ping(chain):
     return None
 
 
-def warn(state_settings, text):
-    """Сообщение модераторам (раз в запуск, только если что-то не так)."""
+def warn(state, text):
+    """Сообщение модераторам, что что-то не так (не чаще раза в 3 часа)."""
+    print(re.sub(r"<[^>]+>", "", text))
+    if state is not None:
+        if bot.NOW - state.get("backup_warned", 0) < 3 * 3600:
+            return
+        state["backup_warned"] = bot.NOW
     if bot.BOT_TOKEN and bot.MOD_CHAT_ID and not bot.DRY_RUN:
         bot.tg("sendMessage", chat_id=bot.MOD_CHAT_ID, text=text, parse_mode="HTML", quiet=True,
                disable_notification=True)
 
 
-def main(args):
+def main(args, state=None):
+    """state — состояние дежурного, если запасного зовёт он сам (тогда предупреждения не повторяются)."""
     if "--make" in args:     # панель: черновики из выбранных модератором (candidates.json после peek)
         return make_selected([int(a) for a in args if a.isdigit()])
     force = "--force" in args
@@ -433,14 +453,14 @@ def main(args):
     if not force and mode == "claude":
         return print("Режим «только Claude» (/editor claude) — запасной редактор не нужен.")
     bot.editor_store()
-    if not force and mode == "auto":
-        if claude_came(bot.editor_runs(), bot.NOW):
-            return print("Claude в эту смену уже брал новости — запасной не нужен.")
+    if not force:
+        need, why = shift_free(bot.editor_runs(), time.time(), mode)
+        if not need:
+            return print(why)
     chain = chain_of(s)
     alive = ping(chain)
     if not alive:
-        print("Ни одна модель не отвечает — проверь ключи.")
-        return warn(s, "⚠️ <b>Запасной ИИ-редактор не смог работать</b>: ни одна модель не отвечает "
+        return warn(state, "⚠️ <b>Запасной ИИ-редактор не смог работать</b>: ни одна модель не отвечает "
                        "(нет ключа или кончились деньги). Ключ — в панели на ПК, блок «ИИ-редактор».")
     chain = [alive] + [c for c in chain if c != alive]
     print("Запасной редактор, модель:", model_label(alive))
@@ -455,18 +475,34 @@ def main(args):
         sel, _ = ask(chain, sys_prompt, SELECT_PROMPT.format(today=today(), max_picks=limit, report=report)
                      + strategy.add(s, "select"))
     except Unavailable as e:
-        return warn(s, f"⚠️ Запасной ИИ-редактор: отбор не удался — {e}")
+        return warn(state, f"⚠️ Запасной ИИ-редактор: отбор не удался — {e}")
     picks, used = [], set()
     for p in (sel.get("picks") or []) if isinstance(sel, dict) else []:
         i = p.get("index") if isinstance(p, dict) else None
         if isinstance(i, int) and 0 <= i < len(items) and i not in used:
             used.add(i)
             picks.append(p)
+    picks = world_cap(picks, strategy.conf(s).get("world_share"))
     picks += [{"index": i, "tone": "", "search": ""} for i, it in enumerate(items)
               if it.get("priority") and i not in used]          # заказанное модератором — всегда
     picks = picks[:limit + sum(bool(it.get("priority")) for it in items)]
     print(f"Отобрано {len(picks)} из {len(items)}")
     produce(items, picks, s, chain, sys_prompt)
+
+
+def world_cap(picks, share):
+    """Канал — об исламском мире: остального («islamic»: false) оставляем не больше доли share (минимум одну)."""
+    if share is None:
+        return picks
+    room = max(1, int(share * len(picks)))
+    out = []
+    for p in picks:
+        if p.get("islamic") is False:
+            if room <= 0:
+                continue
+            room -= 1
+        out.append(p)
+    return out
 
 
 def make_selected(indexes):
