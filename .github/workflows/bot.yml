@@ -17,7 +17,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - name: Скачать код
         uses: actions/checkout@v4
@@ -34,6 +34,7 @@ jobs:
       - name: Запустить бота
         run: python bot.py
         env:
+          JOB_MINUTES: "45"
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           MOD_CHAT_ID: ${{ secrets.MOD_CHAT_ID }}

@@ -1,0 +1,47 @@
+name: Будильник
+
+# Расписание GitHub (cron) опаздывает на часы и пропускает запуски. Поэтому будильник сам смотрит на часы
+# раз в 15 минут (таймер среды «pause», сервер в это время не занят) и будит бота только в 6 смен:
+# 07, 10, 13, 16, 19 и 22 часа по Ташкенту — первые 75 минут смены, чтобы дождаться редактора и прислать черновики.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */2 * * *"    # если цепочка вдруг оборвалась — заведёт её заново
+
+permissions:
+  actions: write
+
+concurrency:
+  group: tick                 # одновременно только одна цепочка
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: pause
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Смена началась — разбудить бота
+        run: |
+          now=$(date -u +%s)
+          day=$(date -u -d "today 00:00" +%s)
+          start=$((day - 86400 + 17 * 3600))
+          for h in 2 5 8 11 14 17; do
+            t=$((day + h * 3600))
+            if [ "$t" -le "$now" ]; then start=$t; fi
+          done
+          last=$(gh run list -w bot.yml -L 1 --json createdAt -q '.[0].createdAt')
+          last=$(date -u -d "${last:-2000-01-01}" +%s)
+          mins=$(((now - start) / 60))
+          echo "С начала смены прошло $mins мин"
+          if [ "$mins" -lt 75 ] || [ "$last" -lt "$start" ]; then
+            gh workflow run bot.yml && echo "Бот запущен"
+          else
+            echo "Смена уже отработана — не бужу"
+          fi
+      - name: Завести будильник снова
+        if: always()
+        run: gh workflow run tick.yml
