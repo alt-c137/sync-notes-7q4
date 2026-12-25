@@ -473,7 +473,7 @@ def main(args, state=None):
     report = bot.fetch_report(items, recent, mode_)
     try:
         sel, _ = ask(chain, sys_prompt, SELECT_PROMPT.format(today=today(), max_picks=limit, report=report)
-                     + strategy.add(s, "select"))
+                     + strategy.add(s, "select"), effort=EFFORT)    # без запаса на размышления ответ обрывался
     except Unavailable as e:
         return warn(state, f"⚠️ Запасной ИИ-редактор: отбор не удался — {e}")
     picks, used = [], set()
